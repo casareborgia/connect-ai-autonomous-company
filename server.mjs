@@ -1682,6 +1682,10 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
   };
   const handoffToBackup = (x, tt, fb, reasonShort, sysLine) => {
     tt.assignee = fb.emp.id;
+    // 여러 단계 일: 다시 시작할 때 단계 담당을 보고 직원을 고르므로, 지금 단계의 담당도 대체 직원으로 바꾼다
+    const handStepId = activeStep?.id || stepId || null;
+    const handStep = handStepId ? (tt.steps || []).find((s) => s.id === handStepId) : null;
+    if (handStep && handStep.status !== '완료') handStep.assignee = fb.emp.id;
     tt.status = '대기';
     tt.runStartedAt = null;
     tt.queued = false;
@@ -1692,7 +1696,7 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
     pushHistory(tt, 'system', '대기', tt.reason);
     sys(x, thread, sysLine);
     notifyOwner(x, 'CONNECT AI HQ · 자동 인계', `${tt.title} (${emp.avatarName || emp.name} → ${fb.emp.avatarName || fb.emp.name})`);
-    nextFailover = { taskId: tt.id, trigger, depth: depth + 1, triedEmps: new Set([...tried, emp.id]) };
+    nextFailover = { taskId: tt.id, trigger, depth: depth + 1, triedEmps: new Set([...tried, emp.id]), stepId: handStep ? handStep.id : null, empIdOverride: fb.emp.id };
   };
 
   const handleFailureQuota = (x, tt, rawErrText) => {
@@ -1785,8 +1789,12 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
       routine: linkedRoutine,
     });
     const blockedInText = Boolean(ok && verification.blocked);
-    const effectiveOk = Boolean(ok && !blockedInText);
     const autoVerifyOn = x.settings?.autoVerify !== false;
+    // 결과 없이 끝남(빈 출력 · 진행 안내만): 1회 자동 보완 기회가 남았으면 아래에서 다시 시키고,
+    // 이미 썼거나 쓸 수 없으면 완료가 아니라 실패로 보고 대체 직원에게 넘긴다.
+    const hollow = Boolean(ok && !blockedInText && verification.issues.some((i) => i.code === 'empty_output' || i.code === 'lazy_promise'));
+    const hollowFail = Boolean(autoVerifyOn && hollow && !(verification.retryable && verifyRetry < 1));
+    const effectiveOk = Boolean(ok && !blockedInText && !hollowFail);
     const autoMemOn = x.settings?.autoMemory !== false;
     const accObj = tt.account ? x.resources.find((r) => r.id === tt.account && r.kind === '계정') : null;
     tt.lastVerification = {
@@ -1800,7 +1808,8 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
     if (tt.status === '진행') {
       if (!effectiveOk && handleFailureQuota(x, tt, output)) return;
       if (meta.hung && handleFailureHang(x, tt, meta.hangSec || Math.round(DEFAULT_HANG_MS / 1000))) return;
-      if (!effectiveOk && handleFailureGeneral(x, tt, blockedInText ? '실행 미완료(브라우저/권한 막힘)' : `실행 실패 (코드 ${code})`)) return;
+      const failLabel = blockedInText ? '실행 미완료(브라우저/권한 막힘)' : hollowFail ? '결과 없이 끝남' : `실행 실패 (코드 ${code})`;
+      if (!effectiveOk && handleFailureGeneral(x, tt, failLabel)) return;
 
       // 결정론적 검증 센서 미달(빈 출력 · 승인 완료 후 재정지 · 말로만 약속) → 최대 1회 자동 보완 재실행
       if (autoVerifyOn && verification.retryable && verifyRetry < 1) {
@@ -1846,10 +1855,10 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
           tt.completedAt = nowIso();
           tt.completedBy = emp.id;
         }
-        pushHistory(tt, emp.id, tt.status, effectiveOk ? (verifyRetry > 0 ? '자동 검증 보완 완료' : '실행 끝') : blockedInText ? '실행 미완료 (대체 AI 없음)' : meta.hung ? '무응답(먹통) 중단' : `실행 실패 (코드 ${code})`);
+        pushHistory(tt, emp.id, tt.status, effectiveOk ? (verifyRetry > 0 ? '자동 검증 보완 완료' : '실행 끝') : blockedInText ? '실행 미완료 (대체 AI 없음)' : hollowFail ? '결과 없이 끝남 (대체 AI 없음)' : meta.hung ? '무응답(먹통) 중단' : `실행 실패 (코드 ${code})`);
         syncRoutineLog(x, tt);
         const empLabel = emp.avatarName || emp.name;
-        notifyOwner(x, `CONNECT AI HQ · ${empLabel} ${effectiveOk ? '완료' : '확인 필요'}`, `${tt.title}${effectiveOk ? '' : (blockedInText ? ' (미완료 · 확인 필요)' : ' (실행 중단)')}`);
+        notifyOwner(x, `CONNECT AI HQ · ${empLabel} ${effectiveOk ? '완료' : '확인 필요'}`, `${tt.title}${effectiveOk ? '' : (blockedInText || hollowFail ? ' (미완료 · 확인 필요)' : ' (실행 중단)')}`);
       }
       if (autoMemOn) {
         const ep = extractTaskEpisode({ task: tt, emp, output: outText, ok: effectiveOk, verification, accountName: accObj?.name || '' });
@@ -1861,6 +1870,15 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
       recordVerificationStat(x, verification, { wasRepair: verifyRetry > 0 });
       if (!tt.completedAt) tt.completedAt = nowIso();
       if (!tt.completedBy) tt.completedBy = emp.id;
+      // 이번 실행이 맡은 단계가 아직 열려 있으면 출력과 함께 닫는다 (할 일만 완료되고 단계는 "진행"으로 남는 것 방지)
+      const runStepId = activeStep?.id || stepId || null;
+      const runStep = runStepId && Array.isArray(tt.steps) ? tt.steps.find((s) => s.id === runStepId) : null;
+      if (runStep && runStep.status !== '완료') {
+        runStep.status = '완료';
+        runStep.doneAt = nowIso();
+        runStep.doneBy = emp.id;
+        if (!runStep.output) runStep.output = String(output || '').slice(0, 2000);
+      }
       if (!tt.resultSummary && outText && outText !== '(출력 없음)') {
         tt.resultSummary = summarizeText(outText, 240);
       }
@@ -1936,7 +1954,7 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
       }).catch((err) => console.log(`[검증 보완 실패] ${r.taskId} ${err.message}`)), 150);
     } else if (nextFailover) {
       const f = nextFailover;
-      setTimeout(() => startRun(f.taskId, f.trigger, { depth: f.depth, triedEmps: f.triedEmps }).catch((err) => console.log(`[자동 우회 실패] ${f.taskId} ${err.message}`)), 150);
+      setTimeout(() => startRun(f.taskId, f.trigger, { depth: f.depth, triedEmps: f.triedEmps, stepId: f.stepId, empIdOverride: f.empIdOverride }).catch((err) => console.log(`[자동 우회 실패] ${f.taskId} ${err.message}`)), 150);
     } else if (nextRelayTaskId) {
       const relayId = nextRelayTaskId;
       setTimeout(() => startRun(relayId, 'auto').catch((err) => console.log(`[협업 바통 자동 착수 실패] ${relayId} ${err.message}`)), 180);
