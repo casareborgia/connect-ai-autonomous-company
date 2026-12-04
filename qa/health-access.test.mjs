@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureHealth, normalizeHealthPayload, ingestHealthEntry, evaluateHealth } from '../lib/health.mjs';
 import { BROWSER_CATALOG, PHONE_MODES, pickBrowser, pickPhone, phonePromptBlock } from '../lib/tools.mjs';
 import { AI_CATALOG } from '../lib/catalog.mjs';
+import { runnerInfo } from '../lib/agents.mjs';
 import { seedData } from '../lib/seed.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -87,7 +88,52 @@ test('브라우저·스마트폰·AI 직원 카탈로그 확장 및 아이폰 �
   assert.match(block, /잠금 해제.*결제.*송금/);
 });
 
-async function startTestServer() {
+test('ELDO 브라우저: 카탈로그·이름 지정 선택·Claude Code 무인 실행 허용 도구', () => {
+  const eldo = BROWSER_CATALOG.find((b) => b.key === 'eldo');
+  assert.ok(eldo);
+  assert.equal(eldo.bin, 'cab');
+  assert.match(eldo.guide, /cab nodejs/);
+  assert.match(eldo.guide, /askHuman|handOff/);
+
+  const d = seedData();
+  d.resources.push(
+    { id: 'br-eldo', kind: '브라우저', name: 'ELDO', preset: 'eldo', status: '사용 가능', isDefault: true },
+    { id: 'br-ego', kind: '브라우저', name: 'Ego Lite', preset: 'ego-lite', status: '사용 가능', isDefault: false },
+  );
+  assert.equal(pickBrowser('엘도에서 스튜디오 지표 읽어 줘', d.resources)?.id, 'br-eldo');
+  assert.equal(pickBrowser('유튜브 스튜디오 확인해 줘', d.resources)?.id, 'br-eldo');
+  assert.equal(pickBrowser('에고 라이트로 확인해 줘', d.resources)?.id, 'br-ego');
+
+  const args = runnerInfo('claude').args('hi');
+  const allowed = args[args.indexOf('--allowedTools') + 1];
+  assert.match(allowed, /Bash\(cab \*\)/);
+  assert.doesNotMatch(allowed, /Bash\(\*\)|Bash,|^Bash$/);
+});
+
+test('서버 통합: ELDO 언급 할 일과 기본 브라우저 ELDO의 프롬프트 안내', async () => {
+  const srv = await startTestServer({ AIHQ_CAB_BIN: process.execPath });
+  try {
+    // 브라우저 자원이 없어도 할 일에 ELDO를 적으면 cab 사용 안내가 붙는다
+    const t1 = await srv.ui('POST', '/api/ui/tasks', { title: '엘도에서 쓰레드 알림 확인해 줘', assignee: 'codex' });
+    assert.equal(t1.status, 200);
+    const p1 = await srv.ui('GET', `/api/ui/tasks/${t1.body.id}/prompt-preview`);
+    assert.equal(p1.status, 200);
+    assert.match(p1.body.prompt, /쓸 브라우저: ELDO .*cab nodejs/);
+    assert.match(p1.body.prompt, /task\.finish\(\{ keep: \[\] \}\)/);
+
+    // ELDO를 기본 브라우저로 등록하면 이름을 적지 않은 웹 일에도 ELDO가 잡힌다
+    const br = await srv.ui('POST', '/api/ui/resources', { kind: '브라우저', name: 'ELDO', preset: 'eldo', isDefault: true });
+    assert.equal(br.status, 200);
+    assert.equal(br.body.command, 'cab nodejs');
+    const t2 = await srv.ui('POST', '/api/ui/tasks', { title: '유튜브 스튜디오 지표 확인해 줘', assignee: 'codex' });
+    const p2 = await srv.ui('GET', `/api/ui/tasks/${t2.body.id}/prompt-preview`);
+    assert.match(p2.body.prompt, /쓸 브라우저: ELDO \(사용법: eldo-browser 스킬/);
+  } finally {
+    await srv.stop();
+  }
+});
+
+async function startTestServer(extraEnv = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aihq-ha-'));
   const port = 19910 + Math.floor(Math.random() * 500);
   const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
@@ -100,6 +146,7 @@ async function startTestServer() {
       AIHQ_NO_OPEN: '1',
       AIHQ_DISPATCH: '0',
       AIHQ_LLM_MODEL: '',
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
