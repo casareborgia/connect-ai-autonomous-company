@@ -4282,7 +4282,7 @@ async function delegateGoal(body, { via = 'ui' } = {}) {
   };
 
   const LOCAL_CU_RE = /(eldo|엘도|ego\s*lite|egolite|에고\s*라이트|ego-browser|aside|어사이드|컴퓨터\s*유즈|화면\s*조작|아이폰\s*미러링)/i;
-  const LOCAL_ONLY_HINT_RE = /(ollama|올라마|로컬\s*ai|오프라인|비공개\s*문서|외부\s*전송\s*금지)/i;
+  const LOCAL_ONLY_HINT_RE = /(ollama|올라마|로컬\s*ai|로컬에서만|오프라인|비공개\s*(문서|메모|자료)|외부\s*(전송|유출)\s*금지)/i;
   const NEEDS_TOOLS_RE = /(깃허브|github|\bgit\b|레포|리포|커밋|이슈|\bpr\b|브라우저|웹|사이트|검색|트렌드|유튜브|youtube|인스타|instagram|이메일|메일|gmail|노션|슬랙|파일|폴더|디렉토리|코드|코딩|버그|개발|실행|설치|배포|서버|터미널|api|스크립트|크롤링|블렌더|blender|리모션|remotion|모션|eldo|엘도|ego\s*lite|에고\s*라이트|ego-browser|화면|클릭|다운로드|체크|점검|확인|조회|수집|스캔|분석|해부)/i;
   const LIGHT_TASK_RE = /(요약|번역|문서\s*정리|메모\s*정리|분류|체크리스트)/i;
   const HEAVY_CODE_RE = /(코딩|코드|버그|개발|리모션|remotion|모션|블렌더|blender|영상|브라우저|크롤링|분석|해부|깃허브|github)/i;
@@ -4323,6 +4323,12 @@ async function delegateGoal(body, { via = 'ui' } = {}) {
       return names.some((nm) => (/^[a-z0-9]+$/.test(nm) ? new RegExp(`(?<![a-z0-9])${nm}(?![a-z0-9])`, 'i').test(low) : low.includes(nm)));
     });
     if (mentioned && !(preferDistinct && usedIds?.has(mentioned.id))) return mentioned;
+
+    // 0-1순위: 대표가 비공개·로컬 전용이라고 적은 일은 스킬보다 먼저, 실행 가능한 로컬 AI 직원에게 준다
+    if (wantsLocalOnly) {
+      const locals = distinctPool(d.employees.filter((e) => e.engine === 'local' && isRunnable(e)));
+      if (locals.length) return [...locals].sort((a, b) => score(b) - score(a))[0];
+    }
 
     // 1순위: 해당 작업에 딱 맞는 주요·세부 스킬(GitHub·npx 포함)을 장착한 직원 우선 배정
     const skillPool = distinctPool(d.employees)
@@ -4442,8 +4448,10 @@ async function delegateGoal(body, { via = 'ui' } = {}) {
       return rObj;
     }
 
-    const clauses = splitGoalClauses(goal);
-    const wantCollab = Boolean(body.collab);
+    // 비공개·로컬 전용 목표는 여러 직원(클라우드 포함)에게 나눠 주지 않는다
+    const goalLocalOnly = LOCAL_ONLY_HINT_RE.test(goal) && d.employees.some((e) => e.engine === 'local' && isRunnable(e));
+    const clauses = goalLocalOnly ? [goal] : splitGoalClauses(goal);
+    const wantCollab = Boolean(body.collab) && !goalLocalOnly;
     const isParallel = body.collabMode === 'parallel' || /(동시에|한꺼번에|병렬로|같이\s*돌려)/.test(goal);
     const usedIds = new Set();
 
