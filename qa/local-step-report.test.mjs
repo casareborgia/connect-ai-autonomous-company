@@ -65,3 +65,16 @@ test('키·인증 폴더(.ssh 등) 안 파일은 붙이지 않는다', () => {
   fs.writeFileSync(note, '비밀');
   assert.deepEqual(prevStepReports(task(`메모: ${note}`), { home }), []);
 });
+
+test('폴더 이름에 띄어쓰기가 있어도 백틱으로 감싼 경로는 붙인다', () => {
+  const vault = path.join(home, 'coding', 'LLM 위키작업', '04_아카이브', '일지');
+  fs.mkdirSync(vault, { recursive: true });
+  const diary = path.join(vault, '2026-12-05.md');
+  fs.writeFileSync(diary, '# 2026-12-05 일지\n- HQ 빈 결과 버그를 고쳤다\n');
+  const out = prevStepReports(task(`후보 1개 / 대조 ok 0\n일지: \`${diary}\``), { home });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].path, diary);
+  assert.match(out[0].text, /빈 결과 버그/);
+  // 백틱 없이 띄어쓰기 경로를 적으면 잘린 경로라 붙지 않는다
+  assert.deepEqual(prevStepReports(task(`일지: ${diary}`), { home }), []);
+});
