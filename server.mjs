@@ -1220,9 +1220,12 @@ function taskPromptCommon(d, emp, t, ragBundle = null, targetStepId = null) {
   const resolvedKb = resolveTaskKnowledge(d, emp, fullText, explicitKbIds, { isCollab });
   const kbLines = resolvedKb.map((x) => x.chunk);
   const hasPinnedKb = resolvedKb.some((x) => x.pinned);
-  const autoEgoLine = !browser && /(ego\s*lite|egolite|에고\s*라이트|ego-browser)/i.test(fullText) && findBin('ego-browser', 'AIHQ_EGO_BIN')
-    ? '쓸 브라우저: Ego Lite (명령: ego-browser nodejs · 웹 확인 후 task.finish({ keep: [] })로 스페이스를 닫으세요)'
-    : '';
+  const autoEgoLine = browser ? ''
+    : /(eldo|엘도)/i.test(fullText) && findBin('cab', 'AIHQ_CAB_BIN')
+      ? '쓸 브라우저: ELDO (eldo-browser 스킬 · 명령: cab nodejs · 비밀번호·OTP·결제는 askHuman/handOff로 대표에게 넘기고, 끝나면 task.finish({ keep: [] })로 내가 연 공간만 닫으세요)'
+      : /(ego\s*lite|egolite|에고\s*라이트|ego-browser)/i.test(fullText) && findBin('ego-browser', 'AIHQ_EGO_BIN')
+        ? '쓸 브라우저: Ego Lite (명령: ego-browser nodejs · 웹 확인 후 task.finish({ keep: [] })로 스페이스를 닫으세요)'
+        : '';
   const gateApproved = Boolean(t.gate && t.gateApprovedAt);
   const autoApproved = Boolean((t.autoApprove || routine?.autoApprove) && (!t.gate || AUTO_APPROVE_GATES.has(t.gate)));
   const approvedAtLabel = gateApproved ? `${ymd(new Date(t.gateApprovedAt))} ${hm(new Date(t.gateApprovedAt))}` : '';
@@ -4247,9 +4250,9 @@ route('POST', '/api/ui/coordinator/delegate', async ({ body }) => {
     return typeof u?.pct5h === 'number' ? u.pct5h : null;
   };
 
-  const LOCAL_CU_RE = /(ego\s*lite|egolite|에고\s*라이트|ego-browser|aside|어사이드|컴퓨터\s*유즈|화면\s*조작|아이폰\s*미러링)/i;
+  const LOCAL_CU_RE = /(eldo|엘도|ego\s*lite|egolite|에고\s*라이트|ego-browser|aside|어사이드|컴퓨터\s*유즈|화면\s*조작|아이폰\s*미러링)/i;
   const LOCAL_ONLY_HINT_RE = /(ollama|올라마|로컬\s*ai|오프라인|비공개\s*문서|외부\s*전송\s*금지)/i;
-  const NEEDS_TOOLS_RE = /(깃허브|github|\bgit\b|레포|리포|커밋|이슈|\bpr\b|브라우저|웹|사이트|검색|트렌드|유튜브|youtube|인스타|instagram|이메일|메일|gmail|노션|슬랙|파일|폴더|디렉토리|코드|코딩|버그|개발|실행|설치|배포|서버|터미널|api|스크립트|크롤링|블렌더|blender|리모션|remotion|모션|ego\s*lite|에고\s*라이트|ego-browser|화면|클릭|다운로드|체크|점검|확인|조회|수집|스캔|분석|해부)/i;
+  const NEEDS_TOOLS_RE = /(깃허브|github|\bgit\b|레포|리포|커밋|이슈|\bpr\b|브라우저|웹|사이트|검색|트렌드|유튜브|youtube|인스타|instagram|이메일|메일|gmail|노션|슬랙|파일|폴더|디렉토리|코드|코딩|버그|개발|실행|설치|배포|서버|터미널|api|스크립트|크롤링|블렌더|blender|리모션|remotion|모션|eldo|엘도|ego\s*lite|에고\s*라이트|ego-browser|화면|클릭|다운로드|체크|점검|확인|조회|수집|스캔|분석|해부)/i;
   const LIGHT_TASK_RE = /(요약|번역|문서\s*정리|메모\s*정리|분류|체크리스트)/i;
   const HEAVY_CODE_RE = /(코딩|코드|버그|개발|리모션|remotion|모션|블렌더|blender|영상|브라우저|크롤링|분석|해부|깃허브|github)/i;
   const isRunnable = (e) => Boolean(e && e.runMode !== 'off' && canRun(e));
