@@ -35,14 +35,14 @@ async function fakeLmStudio() {
   return srv;
 }
 
-async function startServer(lmUrl) {
+async function startServer(lmUrl, ramPct = 78) {
   const port = await freePort();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aihq-local-'));
   const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
     env: {
       ...process.env, AIHQ_PORT: String(port), AIHQ_DATA_DIR: dir, AIHQ_WORKSPACES: path.join(dir, 'ws'), AIHQ_SEED: 'example', AIHQ_DISPATCH: '0',
       AIHQ_AUTOMATIONS: path.join(dir, 'none.json'), AIHQ_CLAUDE_BIN: STUB, AIHQ_CODEX_BIN: STUB, AIHQ_AGY_BIN: STUB, AIHQ_GEMINI_BIN: STUB, AIHQ_OPENCODE_BIN: STUB,
-      AIHQ_OLLAMA_URL: 'http://127.0.0.1:9', AIHQ_LMSTUDIO_URL: lmUrl, AIHQ_TEST_RAM_PCT: '78', AIHQ_NO_NOTIFY: '1', AIHQ_NO_CAFFEINATE: '1', AIHQ_NO_BROWSER_PROBE: '1',
+      AIHQ_OLLAMA_URL: 'http://127.0.0.1:9', AIHQ_LMSTUDIO_URL: lmUrl, AIHQ_TEST_RAM_PCT: String(ramPct), AIHQ_NO_NOTIFY: '1', AIHQ_NO_CAFFEINATE: '1', AIHQ_NO_BROWSER_PROBE: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -105,4 +105,26 @@ test('비공개·로컬 전용 지시의 자동 배분', async (t) => {
     const r = await delegate('유튜브 영상 비공개로 바꿔줘');
     assert.ok(!locals.includes(r.assignee), `담당: ${r.assignee}`);
   });
+});
+
+test('맥 과부하(RAM 90%)에서 첫 단계가 로컬 직원인 여러 문장 지시도 바로 답한다', async (t) => {
+  const lm = await fakeLmStudio();
+  t.after(() => lm.close());
+  const srv = await startServer(`http://127.0.0.1:${lm.address().port}`, 90);
+  t.after(srv.stop);
+  assert.equal((await srv.ui('PATCH', '/api/ui/employees/gemma', { model: 'lmstudio:fake-chat', runMode: 'auto' })).status, 200);
+  for (const id of ['claude', 'codex']) assert.equal((await srv.ui('PATCH', `/api/ui/employees/${id}`, { runMode: 'auto' })).status, 200);
+  const state = (await srv.ui('GET', '/api/state')).body.data;
+  const engineOf = (id) => state.employees.find((e) => e.id === id)?.engine;
+
+  const started = Date.now();
+  const r = await srv.intake('POST', '/api/intake/delegate', { text: '경쟁 채널 세 곳 정리하고, 다음 주 영상 주제 다섯 개 뽑아줘' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.ok(Date.now() - started < 5000, `응답까지 ${Date.now() - started}ms`);
+
+  // 과부하라 첫 단계의 로컬 직원 몫은 클라우드 직원이 넘겨받는다 (단계 담당도 함께 바뀐다)
+  const task = (await srv.ui('GET', '/api/state')).body.data.tasks.find((x) => x.id === (r.body.data || r.body).id);
+  const first = (task.steps || [])[0];
+  assert.ok(first, '단계가 있어야 함');
+  assert.notEqual(engineOf(first.assignee), 'local', `첫 단계 담당: ${first.assignee}`);
 });
