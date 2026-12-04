@@ -21,10 +21,12 @@ function freePort() {
   });
 }
 
-async function fakeLmStudio() {
+async function fakeLmStudio(seen = []) {
   const srv = http.createServer((req, res) => {
-    req.resume();
+    let body = '';
+    req.on('data', (c) => { body += c; });
     req.on('end', () => {
+      if (req.url === '/v1/chat/completions') seen.push(body);
       res.setHeader('Content-Type', 'application/json');
       if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'fake-chat' }] }));
       if (req.url === '/v1/chat/completions') return res.end(JSON.stringify({ choices: [{ message: { content: '정리했습니다.' } }] }));
@@ -35,14 +37,14 @@ async function fakeLmStudio() {
   return srv;
 }
 
-async function startServer(lmUrl, ramPct = 78) {
+async function startServer(lmUrl, ramPct = 78, extraEnv = {}) {
   const port = await freePort();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aihq-local-'));
   const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
     env: {
       ...process.env, AIHQ_PORT: String(port), AIHQ_DATA_DIR: dir, AIHQ_WORKSPACES: path.join(dir, 'ws'), AIHQ_SEED: 'example', AIHQ_DISPATCH: '0',
       AIHQ_AUTOMATIONS: path.join(dir, 'none.json'), AIHQ_CLAUDE_BIN: STUB, AIHQ_CODEX_BIN: STUB, AIHQ_AGY_BIN: STUB, AIHQ_GEMINI_BIN: STUB, AIHQ_OPENCODE_BIN: STUB,
-      AIHQ_OLLAMA_URL: 'http://127.0.0.1:9', AIHQ_LMSTUDIO_URL: lmUrl, AIHQ_TEST_RAM_PCT: String(ramPct), AIHQ_NO_NOTIFY: '1', AIHQ_NO_CAFFEINATE: '1', AIHQ_NO_BROWSER_PROBE: '1',
+      AIHQ_OLLAMA_URL: 'http://127.0.0.1:9', AIHQ_LMSTUDIO_URL: lmUrl, AIHQ_TEST_RAM_PCT: String(ramPct), AIHQ_NO_NOTIFY: '1', AIHQ_NO_CAFFEINATE: '1', AIHQ_NO_BROWSER_PROBE: '1', ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -127,4 +129,32 @@ test('맥 과부하(RAM 90%)에서 첫 단계가 로컬 직원인 여러 문장 
   const first = (task.steps || [])[0];
   assert.ok(first, '단계가 있어야 함');
   assert.notEqual(engineOf(first.assignee), 'local', `첫 단계 담당: ${first.assignee}`);
+});
+
+test('로컬 직원 단계는 앞 단계가 남긴 보고서 파일 내용을 받아서 일한다', async (t) => {
+  const seen = [];
+  const lm = await fakeLmStudio(seen);
+  t.after(() => lm.close());
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'aihq-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const report = path.join(home, 'listen-2026-12-05.md');
+  fs.writeFileSync(report, '# Listening report\n- 보고서에만 있는 문장: 픽셀아트 사무실 글이 반응 좋음\n');
+  const srv = await startServer(`http://127.0.0.1:${lm.address().port}`, 60, { HOME: home });
+  t.after(srv.stop);
+  assert.equal((await srv.ui('PATCH', '/api/ui/employees/gemma', { model: 'lmstudio:fake-chat', runMode: 'auto' })).status, 200);
+
+  const made = await srv.ui('POST', '/api/ui/tasks', { title: '리스닝 요약 시험', assignee: 'jay' });
+  assert.equal(made.status, 200, JSON.stringify(made.body));
+  const id = (made.body.data || made.body).id || (made.body.data || made.body).task?.id;
+  assert.equal((await srv.ui('POST', `/api/ui/tasks/${id}/steps`, { title: '리스닝 수집', assignee: 'jay' })).status, 200);
+  assert.equal((await srv.ui('POST', `/api/ui/tasks/${id}/steps`, { title: '세 줄 요약', assignee: 'gemma' })).status, 200);
+  const done1 = await srv.ui('PATCH', `/api/ui/tasks/${id}/steps/s1`, { status: '완료', output: `X 25건을 모았습니다. 리포트: ${report} / 내 X: 조회 501회` });
+  assert.equal(done1.status, 200, JSON.stringify(done1.body));
+
+  const run = await srv.ui('POST', `/api/ui/tasks/${id}/run`, {});
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  for (let i = 0; i < 50 && !seen.some((b) => b.includes('픽셀아트 사무실')); i++) await new Promise((r) => setTimeout(r, 100));
+  const prompt = seen.find((b) => b.includes('세 줄 요약')) || seen.join('\n');
+  assert.match(prompt, /픽셀아트 사무실 글이 반응 좋음/, '보고서 내용이 로컬 모델 요청에 없음');
+  assert.match(prompt, /report_data/);
 });
