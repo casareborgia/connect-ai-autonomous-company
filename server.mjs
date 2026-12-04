@@ -1469,6 +1469,18 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
   const tried = triedEmps instanceof Set ? triedEmps : new Set();
   let d = store.data;
   let t = getTask(d, taskId);
+  // 대체 직원 넘기기가 되풀이되면 응답을 붙잡지 말고 대기열로 돌린다 (안전장치)
+  if (depth > 6) {
+    const qReason = '대체 직원 넘기기가 계속 되풀이돼 잠시 멈췄어요 · 2분 뒤 다시 시도';
+    await store.mutate((x) => {
+      const tt = getTask(x, taskId);
+      tt.queued = true;
+      tt.queueReason = qReason;
+      tt.retryAfter = new Date(Date.now() + 2 * 60000).toISOString();
+      sys(x, `task:${taskId}`, `⏳ 대기열 등록: ${qReason}`);
+    });
+    return { started: false, queued: true, reason: qReason };
+  }
   // 동시(병렬) 협업 할 일이면 배정된 모든 AI 직원을 동시에 가동한다
   if (!stepId && t.stepMode === 'parallel' && Array.isArray(t.steps) && activeSteps(t).length >= 2) {
     assertAccountAllowed(d, t);
@@ -1560,12 +1572,15 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
         await store.mutate((x) => {
           const tt = getTask(x, t.id);
           tt.assignee = cloudFb.emp.id;
+          // 협업 단계 일이면 지금 단계의 담당도 바꾼다 (안 바꾸면 다시 돌 때 같은 로컬 직원을 골라 끝없이 되풀이한다)
+          const st = activeStep ? (tt.steps || []).find((s) => s.id === activeStep.id) : null;
+          if (st) st.assignee = cloudFb.emp.id;
           tt.queued = false;
           tt.queueReason = '';
           tt.retryAfter = null;
-          sys(x, `task:${t.id}`, `⚡ 이 컴퓨터 RAM 과부하(${opt.health?.ramPct ?? '?'}%) → 맥 보호를 위해 로컬 AI(${prevEmp.name}) 대신 클라우드 AI ${cloudFb.emp.name}로 자동 전환했어요`);
+          sys(x, `task:${t.id}`, `⚡ 이 컴퓨터 과부하(${opt.reason || `RAM ${opt.health?.ramPct ?? '?'}%`}) → 맥 보호를 위해 로컬 AI(${prevEmp.name}) 대신 클라우드 AI ${cloudFb.emp.name}로 자동 전환했어요`);
         });
-        return startRun(taskId, trigger, { depth: depth + 1, triedEmps: new Set([...tried, prevEmp.id]) });
+        return startRun(taskId, trigger, { depth: depth + 1, triedEmps: new Set([...tried, prevEmp.id]), stepId: activeStep?.id || stepId || null, empIdOverride: cloudFb.emp.id });
       }
     }
     const retryIso = new Date(Date.now() + 2 * 60000).toISOString();
