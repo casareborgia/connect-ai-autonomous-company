@@ -1810,7 +1810,9 @@ function empQuotaInfo(e) {
       : pctRemain !== null
         ? `${pctRemain}% 남음`
         : (linked ? '연결됨' : '미연결');
-  const shortBrand = ({ claude: 'Claude', codex: 'Codex', gemini: 'Gemini', agy: 'Antigravity', opencode: 'OpenCode', local: 'Ollama' }[e.engine])
+  // 로컬 직원은 모델 앞머리(lmstudio:, ollama:)로 실제로 도는 앱 이름을 보인다
+  const localBrand = /^lmstudio:/i.test(e.model || '') ? 'LM Studio' : /^ollama:/i.test(e.model || '') ? 'Ollama' : '로컬 AI';
+  const shortBrand = ({ claude: 'Claude', codex: 'Codex', gemini: 'Gemini', agy: 'Antigravity', opencode: 'OpenCode', local: localBrand }[e.engine])
     || ENGINE_LABEL[e.engine]
     || shortName(e.id);
   const modelLabel = e.engine === 'local'
@@ -7960,7 +7962,7 @@ function resRow(r) {
     { key: 'code', label: '코딩 · 문서 · 리서치' },
     { key: 'video', label: '영상 · 쇼츠 · 모션' },
     { key: '3d', label: '3D · 블렌더 · 렌더' },
-    { key: 'local', label: '로컬 AI (Ollama)' },
+    { key: 'local', label: '로컬 AI (LM Studio·Ollama)' },
   ];
   const curTags = Array.isArray(r.workTags) ? r.workTags : [];
   const workTagBar = r.kind === '기계' ? h('div', { class: 'res-tags-row' },
@@ -9191,7 +9193,7 @@ function machinesRoutingPanel() {
     { key: 'code', label: '코딩 · 문서 · 리서치' },
     { key: 'video', label: '영상 · 쇼츠 · 모션' },
     { key: '3d', label: '3D · 블렌더 · 렌더' },
-    { key: 'local', label: '로컬 AI (Ollama)' },
+    { key: 'local', label: '로컬 AI (LM Studio·Ollama)' },
   ];
 
   const ownerFor = (tagKey) => {
