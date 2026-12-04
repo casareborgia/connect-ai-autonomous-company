@@ -1,0 +1,108 @@
+// 비공개·로컬 전용 지시는 자동 배분에서도 로컬 AI 직원에게 가고, 여러 직원(클라우드 포함)에게 쪼개지지 않는다.
+// 진짜 CLI 대신 가짜 에이전트, 진짜 LM Studio 대신 가짜 서버를 쓴다.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const STUB = path.join(ROOT, 'qa', 'stub-agent.mjs');
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+    s.on('error', reject);
+  });
+}
+
+async function fakeLmStudio() {
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'fake-chat' }] }));
+      if (req.url === '/v1/chat/completions') return res.end(JSON.stringify({ choices: [{ message: { content: '정리했습니다.' } }] }));
+      res.statusCode = 404; res.end('{}');
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return srv;
+}
+
+async function startServer(lmUrl) {
+  const port = await freePort();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aihq-local-'));
+  const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
+    env: {
+      ...process.env, AIHQ_PORT: String(port), AIHQ_DATA_DIR: dir, AIHQ_WORKSPACES: path.join(dir, 'ws'), AIHQ_SEED: 'example', AIHQ_DISPATCH: '0',
+      AIHQ_AUTOMATIONS: path.join(dir, 'none.json'), AIHQ_CLAUDE_BIN: STUB, AIHQ_CODEX_BIN: STUB, AIHQ_AGY_BIN: STUB, AIHQ_GEMINI_BIN: STUB, AIHQ_OPENCODE_BIN: STUB,
+      AIHQ_OLLAMA_URL: 'http://127.0.0.1:9', AIHQ_LMSTUDIO_URL: lmUrl, AIHQ_TEST_RAM_PCT: '78', AIHQ_NO_NOTIFY: '1', AIHQ_NO_CAFFEINATE: '1', AIHQ_NO_BROWSER_PROBE: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 50; i++) {
+    try { const r = await fetch(`${base}/api/state`); if (r.ok) break; } catch { /* 대기 */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const secret = fs.readFileSync(path.join(dir, '.human-session'), 'utf8').trim();
+  const token = fs.readFileSync(path.join(dir, '.intake-token'), 'utf8').trim();
+  const call = async (method, p, body, headers = {}) => {
+    const r = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  const stop = async () => {
+    child.kill('SIGTERM');
+    await new Promise((r) => child.once('close', r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  return {
+    stop,
+    intake: (method, p, body) => call(method, p, body, { 'X-AIHQ-Intake-Token': token }),
+    ui: (method, p, body) => call(method, p, body, { Origin: base, 'Sec-Fetch-Site': 'same-origin', 'X-HQ-UI': '1', Cookie: `hq_human=${secret}` }),
+  };
+}
+
+test('비공개·로컬 전용 지시의 자동 배분', async (t) => {
+  const lm = await fakeLmStudio();
+  t.after(() => lm.close());
+  const srv = await startServer(`http://127.0.0.1:${lm.address().port}`);
+  t.after(srv.stop);
+
+  const patched = await srv.ui('PATCH', '/api/ui/employees/gemma', { model: 'lmstudio:fake-chat', runMode: 'auto' });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  // 시험 서버는 자동 켜기를 하지 않으니 클라우드 직원도 켜 둔다 (실제 실행은 가짜 에이전트)
+  for (const id of ['claude', 'codex']) assert.equal((await srv.ui('PATCH', `/api/ui/employees/${id}`, { runMode: 'auto' })).status, 200);
+  const state = (await srv.ui('GET', '/api/state')).body.data;
+  const locals = state.employees.filter((e) => e.engine === 'local').map((e) => e.id);
+  const engineOf = (id) => state.employees.find((e) => e.id === id)?.engine;
+
+  const delegate = async (text) => {
+    const r = await srv.intake('POST', '/api/intake/delegate', { text });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    return r.body.data || r.body;
+  };
+
+  await t.test('"오프라인" 번역은 로컬 직원이 맡는다', async () => {
+    const r = await delegate('오프라인으로 이 문장 영어로 번역해줘 이번 주 영상은 금요일에 올립니다');
+    assert.ok(locals.includes(r.assignee), `담당: ${r.assignee}`);
+  });
+
+  await t.test('여러 절로 된 비공개 문서 지시도 쪼개지 않고 로컬 직원 한 명이 맡는다', async () => {
+    const r = await delegate('비공개 문서 정리해줘: 예산은 줄이고 일정은 그대로 두기로 함, 다음 상담은 미정');
+    assert.ok(locals.includes(r.assignee), `담당: ${r.assignee}`);
+    const stepOwners = (r.steps || []).map((s) => s.assignee).filter(Boolean);
+    assert.ok(stepOwners.every((id) => engineOf(id) === 'local'), `단계 담당: ${stepOwners.join(', ')}`);
+  });
+
+  await t.test('클라우드 일인 "유튜브 영상 비공개 전환"은 로컬로 묶지 않는다', async () => {
+    const r = await delegate('유튜브 영상 비공개로 바꿔줘');
+    assert.ok(!locals.includes(r.assignee), `담당: ${r.assignee}`);
+  });
+});
