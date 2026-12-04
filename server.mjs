@@ -329,6 +329,34 @@ async function loadSecret() {
   }
 }
 
+// ───────── 텔레그램 입구 (intake) ─────────
+// 같은 맥에서 도는 텔레그램 봇이 대표의 지시를 넘기는 곳. 토큰은 DATA_DIR/.intake-token (0600) 에 두고
+// 봇이 그 파일을 읽는다. 할 일·반복 명령 만들기, 텔레그램으로 만든 루틴 켜기, 현황 보기만 된다. 승인은 못 한다.
+const INTAKE_FILE = path.join(DATA_DIR, '.intake-token');
+let INTAKE_TOKEN;
+
+async function loadIntakeToken() {
+  try {
+    INTAKE_TOKEN = (await fs.readFile(INTAKE_FILE, 'utf8')).trim();
+  } catch {
+    INTAKE_TOKEN = '';
+  }
+  if (INTAKE_TOKEN.length < 32) {
+    INTAKE_TOKEN = crypto.randomBytes(32).toString('hex');
+    await fs.writeFile(INTAKE_FILE, INTAKE_TOKEN, { mode: 0o600 });
+  }
+}
+
+function requireIntake(req, viaLan) {
+  // AIHQ_HOST 로 와이파이에 연 경우에도 이 맥에서 온 요청만 받는다
+  const from = String(req.socket?.remoteAddress || '');
+  if (viaLan || !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(from)) throw new HttpError(403, '텔레그램 입구는 이 맥 안에서만 쓸 수 있어요.');
+  if (isAgentRequest(req)) throw new HttpError(403, 'AI 직원 경로에서는 할 수 없는 일입니다.');
+  if (req.headers.origin) throw new HttpError(403, '브라우저에서 보낸 요청은 받지 않습니다.');
+  const tok = String(req.headers['x-aihq-intake-token'] || '').trim();
+  if (!tok || !INTAKE_TOKEN || !safeEqual(tok, INTAKE_TOKEN)) throw new HttpError(401, '텔레그램 입구 토큰이 올바르지 않습니다.');
+}
+
 function cookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
@@ -4227,7 +4255,9 @@ function inferClauseTeam(clause) {
   return null;
 }
 
-route('POST', '/api/ui/coordinator/delegate', async ({ body }) => {
+// 한 줄 목표를 메인 AI 가 나눠 맡긴다. 화면(UI)과 텔레그램 입구(intake)가 같이 쓴다.
+// via: 'ui' | 'intake'. intake 로 들어온 반복 명령은 꺼진 루틴으로만 만든다 (텔레그램에서 한 번 더 눌러야 켜짐).
+async function delegateGoal(body, { via = 'ui' } = {}) {
   const goal = text(body.title || body.goal, 400);
   if (!goal) throw new HttpError(400, '배분할 할 일이나 목표를 적어 주세요.');
   const localStat = await currentLocalStat();
@@ -4239,6 +4269,7 @@ route('POST', '/api/ui/coordinator/delegate', async ({ body }) => {
   const parsedTime = explicitTime || (runAt ? hm(new Date(runAt)) : extractKoreanTime(goal));
   const targetDate = dateOrNull(body.date) || ymd();
   const recur = !body.asTaskOnly && !delaySec ? extractRecurringSchedule(goal) : null;
+  if (body.requireRecurring && !recur) throw new HttpError(400, '반복 일정을 찾지 못했어요. 예: 매일 9시 ~, 매주 월요일 ~, 30분마다 ~');
   const usageMap = buildEmployeeUsageMap(store.data, scanLocalUsageCached(), ymd());
   let usageOverride = null;
   if (process.env.AIHQ_TEST_USAGE_JSON) {
@@ -4395,7 +4426,8 @@ route('POST', '/api/ui/coordinator/delegate', async ({ body }) => {
         steps: [],
         nextAssignee: null,
         alarm: personalAlarm,
-        enabled: true,
+        enabled: via !== 'intake',
+        intake: via === 'intake' ? 'telegram' : null,
         instruction: chosen ? goal : '',
         gate: detectGate(goal),
         feature: null,
@@ -4561,7 +4593,48 @@ route('POST', '/api/ui/coordinator/delegate', async ({ body }) => {
   }
   const assigneeRunnable = Boolean(targetEmp && targetEmp.runMode !== 'off' && canExec(targetEmp));
   return { ...t, delegated: true, ...meta, delaySec: delaySec || null, assigneeRunnable, autoStarted, autoQueued, queueReason };
-}, UI);
+}
+route('POST', '/api/ui/coordinator/delegate', async ({ body }) => delegateGoal(body), UI);
+
+// 텔레그램 입구: 한 줄 지시 → 할 일 또는 (꺼진) 루틴. requireRecurring 이면 반복 일정이 있어야 한다.
+route('POST', '/api/intake/delegate', async ({ req, body, viaLan }) => {
+  requireIntake(req, viaLan);
+  const goal = text(body.text, 400);
+  if (!goal) throw new HttpError(400, '지시 내용을 적어 주세요.');
+  return delegateGoal({ title: goal, requireRecurring: Boolean(body.requireRecurring) }, { via: 'intake' });
+});
+
+// 텔레그램으로 만든 루틴만 텔레그램에서 켤 수 있다. 화면에서 만든 루틴은 건드리지 않는다.
+route('POST', '/api/intake/routines/:id/enable', async ({ req, params, viaLan }) => {
+  requireIntake(req, viaLan);
+  return store.mutate((d) => {
+    const r = d.routines.find((x) => x.id === params.id);
+    if (!r) throw new HttpError(404, '루틴이 없습니다.');
+    if (r.intake !== 'telegram') throw new HttpError(403, '텔레그램으로 만든 루틴만 여기서 켤 수 있어요.');
+    r.enabled = true;
+    ensureRoutineTasks(d);
+    return { id: r.id, title: r.title, enabled: r.enabled };
+  });
+});
+
+// 텔레그램 입구: 오늘 현황 (숫자와 제목만)
+route('GET', '/api/intake/status', async ({ req, viaLan }) => {
+  requireIntake(req, viaLan);
+  const d = store.data;
+  const today = ymd();
+  const todays = d.tasks.filter((t) => t.date === today);
+  const count = (st) => todays.filter((t) => t.status === st).length;
+  const pending = d.approvals.filter((a) => a.status === '대기');
+  return {
+    date: today,
+    tasks: { 대기: count('대기'), 진행: count('진행'), 막힘: count('막힘'), 완료: count('완료') },
+    stuck: todays.filter((t) => t.status === '막힘').slice(0, 5).map((t) => t.title),
+    approvals: pending.length,
+    approvalTitles: pending.slice(0, 5).map((a) => `${a.kind}: ${a.what}`),
+    routines: d.routines.filter((r) => r.enabled !== false).length,
+    routinesOff: d.routines.filter((r) => r.intake === 'telegram' && r.enabled === false).map((r) => ({ id: r.id, title: r.title })).slice(0, 5),
+  };
+});
 
 route('POST', '/api/ui/employees', async ({ body }) => {
   const cat = AI_CATALOG.find((c) => c.key === body.catalog);
@@ -5777,6 +5850,7 @@ async function main() {
     await syncMemoryFiles(DATA_DIR, ensureMemoryStore(store.data)).catch(() => {});
   }
   await loadSecret();
+  await loadIntakeToken();
   const server = http.createServer((req, res) => { handle(req, res).catch((e) => fail(res, e)); });
   server.listen(PORT, HOST, () => {
     console.log(`CONNECT AI HQ 열림: http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}  (pid ${process.pid})`);
