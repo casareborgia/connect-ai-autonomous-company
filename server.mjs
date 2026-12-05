@@ -786,6 +786,14 @@ function syncTaskFromSteps(d, t, { prevActiveId = null, actor = 'jay', note = ''
 
 function completeActiveStepFromRun(d, t, empId, output, note, stepId = null) {
   const act = activeSteps(t);
+  // 이 실행이 맡은 단계를 직원이 실행 중에 보고 도구로 먼저 닫았으면, 결과는 그 단계에만 붙인다.
+  // 다음 직원의 단계를 대신 닫으면 그 직원의 실제 결과가 버려진다 (2026-12-05 t108).
+  const ownStep = stepId ? (t.steps || []).find((x) => x.id === stepId) : null;
+  if (ownStep && !act.some((x) => x.id === stepId)) {
+    if (output && !String(ownStep.output || '').trim()) ownStep.output = String(output).slice(0, 2000);
+    if (!t.resultSummary && output && t.status === '완료') t.resultSummary = summarizeText(output, 240);
+    return { taskDone: false, nextStep: null, alreadyClosed: true };
+  }
   const s = (stepId ? act.find((x) => x.id === stepId) : null) || act.find((x) => x.assignee === empId) || act[0];
   if (!s) {
     t.status = '완료';
@@ -1032,6 +1040,11 @@ async function startScriptRun(taskId, emp, trigger, stepId = null) {
       if (!tt) return;
       tt.runStartedAt = null;
       tt.lastRunAt = nowIso();
+      // 맡은 단계를 실행 중에 먼저 닫았으면 결과만 그 단계에 붙인다 (다음 단계가 대기여도)
+      if (ok && stepId && (tt.steps || []).some((s) => s.id === stepId && s.status === '완료')) {
+        completeActiveStepFromRun(x, tt, emp.id, outText.slice(0, 2000), '실행 끝', stepId);
+        return;
+      }
       if (tt.status !== '진행') return;
       if (ok && stepId && Array.isArray(tt.steps) && tt.steps.length) {
         const resStep = completeActiveStepFromRun(x, tt, emp.id, outText.slice(0, 2000), '실행 끝', stepId);
@@ -1805,6 +1818,15 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
       at: verification.verifiedAt,
     };
 
+    // 이 실행이 맡은 단계를 직원이 실행 중에 보고 도구로 먼저 닫았으면, 결과는 그 단계에만 붙이고 끝낸다.
+    // 다음 단계(다른 직원)는 진행 중이든 대기 중이든 건드리지 않는다 (2026-12-05 t108).
+    const ownRunStepId = activeStep?.id || stepId || null;
+    if (effectiveOk && tt.status !== '완료' && ownRunStepId && (tt.steps || []).some((s) => s.id === ownRunStepId && s.status === '완료')) {
+      recordVerificationStat(x, verification, { wasRepair: verifyRetry > 0 });
+      completeActiveStepFromRun(x, tt, emp.id, String(output || '').slice(0, 2000), '실행 끝', ownRunStepId);
+      return;
+    }
+
     if (tt.status === '진행') {
       if (!effectiveOk && handleFailureQuota(x, tt, output)) return;
       if (meta.hung && handleFailureHang(x, tt, meta.hangSec || Math.round(DEFAULT_HANG_MS / 1000))) return;
@@ -1878,6 +1900,8 @@ async function startRun(taskId, trigger, { depth = 0, triedEmps = null, force = 
         runStep.doneAt = nowIso();
         runStep.doneBy = emp.id;
         if (!runStep.output) runStep.output = String(output || '').slice(0, 2000);
+      } else if (runStep && !String(runStep.output || '').trim() && output) {
+        runStep.output = String(output).slice(0, 2000);
       }
       if (!tt.resultSummary && outText && outText !== '(출력 없음)') {
         tt.resultSummary = summarizeText(outText, 240);
