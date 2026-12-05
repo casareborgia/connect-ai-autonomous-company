@@ -47,6 +47,7 @@ import { ROUTINE_PACKS, buildDailyReport } from './lib/packs.mjs';
 import {
   STEP_MODES, STEP_MODE_LABELS, STEP_TEMPLATES, nextStepId, normalizeStep, normalizeSteps,
   autoFillStep, buildTemplateSteps, cloneRoutineSteps, activeSteps, stepView, stepsPromptBlock, sumEstCost, prevStepReports,
+  splitGoalClauses, inferClauseTeam,
 } from './lib/steps.mjs';
 import { exportBlueprint, importBlueprint } from './lib/blueprint.mjs';
 import {
@@ -4297,33 +4298,6 @@ route('POST', '/api/ui/swarm/dispatch', async ({ body }) => {
 }, UI);
 
 // 메인 두뇌 AI + 메인 컴퓨터 자동 배분 (단일 할 일 자동 배치 또는 복합 목표 다부서 릴레이/동시 자동 분할)
-function splitGoalClauses(raw) {
-  const cleaned = String(raw || '').trim();
-  if (!cleaned) return [];
-  // 화살표 / 플러스 / 줄바꿈 / 한국어 연결어("하고", "쓰고", "만들고", "한 뒤", "그리고", 쉼표) 기준 분할
-  // 명사 끝 "고"(로고·광고·참고·경고 등)의 오분할을 막기 위해 동사 연결어미만 분리한다
-  let parts = cleaned
-    .split(/\s*(?:->|→|\n|\+)\s*/)
-    .flatMap((seg) => seg.split(/(?:한\s*(?:뒤|다음|후)에?\s+|그리고\s+|다음으로\s+|,\s*(?=.{3,}))/))
-    .flatMap((seg) => seg.split(/(?<=(?:하고|쓰고|잡고|짜고|만들고|올리고|보내고|찾고|찍고|고치고|바꾸고|뽑고|넣고|돌리고|붙이고|줄이고|늘리고|지우고|읽고|받고|주고))\s+(?=.{3,})/))
-    .map((s) => s.trim().replace(/^[\-•\d.)]+\s*/, '').replace(/[.,]+$/, '').trim())
-    .filter((s) => s.length >= 3);
-  if (parts.length <= 1) return [cleaned];
-  // 너무 잘게 쪼개지지 않게 최대 5단계로 묶는다
-  return parts.slice(0, 5);
-}
-
-function inferClauseTeam(clause) {
-  const s = String(clause || '').toLowerCase();
-  if (/마케팅|홍보|sns|인스타|유튜브\s*(제목|설명|태그|업로드)|스레드|트위터|\bx\b|바이럴|광고|댓글/.test(s)) return 'marketing';
-  if (/썸네일|디자인|배너|카드뉴스|로고|타이포|색감|시안|블렌더|3d|이미지|영상\s*편집|모션|리모션|remotion|hyperframes|하이퍼프레임|쇼츠|포스터/.test(s)) return 'design';
-  if (/코딩|코드|버그|구현|개발|리팩터링|테스트|스크립트|api|서버|배포|빌드|오류|수정|깃허브|github|\bgit\b|레포|리포|커밋|이슈|\bpr\b|터미널|cli|npm|패키지/.test(s)) return 'dev';
-  if (/조사|리서치|검색|트렌드|경쟁사|벤치마크|뉴스|소식|검증|qa|보안|출처|비교/.test(s)) return 'research';
-  if (/이메일|메일|문의|일정|캘린더|정리|체크|점검|백업|감시|ram|알림|운영/.test(s)) return 'ops';
-  if (/기획|대본|글쓰기|카피|초안|요약|번역|보고서|릴리즈|문서|전략|우선순위/.test(s)) return 'plan';
-  return null;
-}
-
 // 한 줄 목표를 메인 AI 가 나눠 맡긴다. 화면(UI)과 텔레그램 입구(intake)가 같이 쓴다.
 // via: 'ui' | 'intake'. intake 로 들어온 반복 명령은 꺼진 루틴으로만 만든다 (텔레그램에서 한 번 더 눌러야 켜짐).
 async function delegateGoal(body, { via = 'ui' } = {}) {
