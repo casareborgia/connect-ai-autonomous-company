@@ -22,7 +22,7 @@ import {
 } from './lib/util.mjs';
 import { readConnectors, summarize, normalizeSite } from './lib/revenue.mjs';
 import { splitUtterance, pickOllamaModel } from './lib/llm.mjs';
-import { ruleAssign, aiAssign, tokens, learnAssignMemory } from './lib/assign.mjs';
+import { ruleAssign, aiAssign, tokens, learnAssignMemory, isFixedRunEmployee, mentionsFullName } from './lib/assign.mjs';
 import { detectGate, GATES } from './lib/gates.mjs';
 import { AI_CATALOG, DEFAULT_GROUPS, TEAMS, SWARM_MISSIONS, AVATAR_PACKS, AVATAR_PRESETS, AVATAR_STYLES, defaultTeamFor, defaultAvatarFor, webUrlFor } from './lib/catalog.mjs';
 import { localStatus, localStatusCached, clearLocalStatusCache, reach, validHostname } from './lib/machines.mjs';
@@ -4364,6 +4364,8 @@ async function delegateGoal(body, { via = 'ui' } = {}) {
     const low = String(clause || '').toLowerCase();
     // 0순위: 사용자가 프롬프트에 특정 AI 이름을 직접 언급한 경우 (미연결이라도 의도 존중)
     const mentioned = d.employees.find((e) => {
+      // 정해진 명령만 돌리는 직원은 이름 전체를 불렀을 때만 (예: "루나 채널 썸네일"은 '루나 지표 수집'이 아니다)
+      if (isFixedRunEmployee(e)) return mentionsFullName(low, e);
       const names = [e.name, e.avatarName, e.id].filter(Boolean).map((x) => String(x).toLowerCase().split(/\s/)[0]).filter((x) => x.length >= 2 && x !== '내가' && x !== '로컬');
       return names.some((nm) => (/^[a-z0-9]+$/.test(nm) ? new RegExp(`(?<![a-z0-9])${nm}(?![a-z0-9])`, 'i').test(low) : low.includes(nm)));
     });
@@ -4378,7 +4380,7 @@ async function delegateGoal(body, { via = 'ui' } = {}) {
     // 1순위: 해당 작업에 딱 맞는 주요·세부 스킬(GitHub·npx 포함)을 장착한 직원 우선 배정
     const skillPool = distinctPool(d.employees)
       .map((e) => ({ e, hits: matchEmployeeSkills(clause, e, tokens) }))
-      .filter((x) => x.hits.length > 0 && !(needsTools && hasToolAgent && x.e.engine === 'local'));
+      .filter((x) => x.hits.length > 0 && !isFixedRunEmployee(x.e) && !(needsTools && hasToolAgent && x.e.engine === 'local'));
     if (skillPool.length) {
       skillPool.sort((a, b) => (b.hits.length * 7 + (b.hits[0]?.primary ? 3 : 0) + score(b.e)) - (a.hits.length * 7 + (a.hits[0]?.primary ? 3 : 0) + score(a.e)));
       return skillPool[0].e;
