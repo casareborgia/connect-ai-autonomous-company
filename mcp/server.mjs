@@ -97,8 +97,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        what: str('무엇을 하려는지'), kind: { type: 'string', enum: ['결제', '업로드', '게시', '메시지 발송', '댓글 답글', '삭제', '기타'] },
-        task_id: str('할 일 아이디 (선택)'), account_id: str('연결 계정 아이디 (선택)'), amount: { type: 'number', description: '금액 (선택)' }, currency: str('통화, 예: KRW'), draft: str('보낼 글 초안 (선택)'),
+        what: str('어디에(채널·계정) 무엇을 할지 한 문장. 할 일 아이디만 적으면 거절된다'), kind: { type: 'string', enum: ['결제', '업로드', '게시', '메시지 발송', '댓글 답글', '삭제', '기타'] },
+        task_id: str('할 일 아이디 (선택)'), account_id: str('연결 계정 아이디 (선택)'), amount: { type: 'number', description: '금액 (선택)' }, currency: str('통화, 예: KRW'), draft: str('게시·발송할 글이면 그 글 전체 (대표가 이 글을 보고 승인한다)'),
       },
       required: ['what'],
     },
