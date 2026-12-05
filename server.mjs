@@ -34,7 +34,7 @@ import { TEMPLATES, validateJob } from './lib/jobspec.mjs';
 import { MUSE_DEFAULTS, MUSE_HOSTS, runMuseOnce } from './lib/muse.mjs';
 import { modelFor, recordModels, UNKNOWN as MODEL_UNKNOWN } from './lib/models.mjs';
 import { automationsFile, loadAutomations, findAutomation, automationEnv, runAutomation, resultText } from './lib/automations.mjs';
-import { BROWSER_CATALOG, PHONE_MODES, OSS_CATALOG, CONNECT_AI_SKILL_KEYS, DESIGN_PRESETS, sanitizeSkillRepoUrl, parseOpenSourceInput, normalizeSubSkills, normalizeEmployeeSkill, matchEmployeeSkills, runSkillDoctor, scanLocalSkills, detectBrowsers, probeEgoLiteCached, detectOpenSource, detectDesktopBridges, pickBrowser, pickPhone, phonePromptBlock, pickTools, pickDesigns } from './lib/tools.mjs';
+import { BROWSER_CATALOG, PHONE_MODES, OSS_CATALOG, CONNECT_AI_SKILL_KEYS, DESIGN_PRESETS, sanitizeSkillRepoUrl, parseOpenSourceInput, normalizeSubSkills, normalizeEmployeeSkill, matchEmployeeSkills, rankEmployeeSkills, runSkillDoctor, scanLocalSkills, detectBrowsers, probeEgoLiteCached, detectOpenSource, detectDesktopBridges, pickBrowser, pickPhone, phonePromptBlock, pickTools, pickDesigns } from './lib/tools.mjs';
 import { ensureHealth, rotateHealthToken, ingestHealthEntry, evaluateHealth } from './lib/health.mjs';
 import { createPowerGuard, DEFAULT_HANG_MS } from './lib/runtime.mjs';
 import { scanLocalUsageCached, buildEmployeeUsageMap } from './lib/usage.mjs';
@@ -3750,8 +3750,9 @@ route('POST', '/api/ui/skills/connect-ai-pack', async ({ body }) => {
   const localSkills = scanLocalSkills();
   const localSet = new Set(localSkills.map((s) => s.key.toLowerCase()));
   const out = await store.mutate((d) => {
-    const cliEmps = d.employees.filter((e) => e.engine !== 'local');
-    const targetPool = cliEmps.length ? cliEmps : d.employees;
+    // 정해진 명령만 돌리는 직원(자동화·결과만 보고)은 스킬을 써도 쓸 수 없으니 받지 않는다
+    const cliEmps = d.employees.filter((e) => e.engine !== 'local' && !isFixedRunEmployee(e));
+    const targetPool = cliEmps.length ? cliEmps : d.employees.filter((e) => !isFixedRunEmployee(e));
     if (!targetPool.length) throw new HttpError(400, '먼저 스킬을 장착할 AI 직원을 1명 이상 추가해 주세요.');
     const pinnedEmp = body?.empId ? d.employees.find((e) => e.id === body.empId) : null;
     const pickEmpFor = (preset) => {
@@ -3769,8 +3770,11 @@ route('POST', '/api/ui/skills/connect-ai-pack', async ({ body }) => {
     let added = 0;
     let updated = 0;
     const assigned = [];
+    const holderOf = (preset) => d.employees.find((e) => (e.skills || []).some((s) =>
+      (s.preset || '').toLowerCase() === preset.key.toLowerCase() || String(s.name || '').toLowerCase() === preset.name.toLowerCase()));
     for (const preset of packPresets) {
-      const emp = pickEmpFor(preset);
+      // 대표가 이미 어느 직원에게 붙여 둔 스킬은 그 직원 쪽만 새로 고친다 (다른 직원에게 다시 붙여 배치를 되돌리지 않는다)
+      const emp = (pinnedEmp ? null : holderOf(preset)) || pickEmpFor(preset);
       if (!Array.isArray(emp.skills)) emp.skills = [];
       const isInstalledLocally = Boolean(preset.published && preset.skill && localSet.has(preset.skill.toLowerCase()));
       const normalized = normalizeEmployeeSkill({
@@ -4377,11 +4381,17 @@ async function delegateGoal(body, { via = 'ui' } = {}) {
 
     // 1순위: 해당 작업에 딱 맞는 주요·세부 스킬(GitHub·npx 포함)을 장착한 직원 우선 배정
     const skillPool = distinctPool(d.employees)
-      .map((e) => ({ e, hits: matchEmployeeSkills(clause, e, tokens) }))
+      // 발동 문구가 그대로 맞은(강한) 스킬만 본다. 세부 스킬 낱말 하나만 겹친 약한 매칭이 여러 개라고 이기지 않게 한다
+      .map((e) => ({ e, hits: rankEmployeeSkills(clause, e, tokens).filter((h) => h.strong) }))
       .filter((x) => x.hits.length > 0 && !isFixedRunEmployee(x.e) && !(needsTools && hasToolAgent && x.e.engine === 'local'));
-    if (skillPool.length) {
-      skillPool.sort((a, b) => (b.hits.length * 7 + (b.hits[0]?.primary ? 3 : 0) + score(b.e)) - (a.hits.length * 7 + (a.hits[0]?.primary ? 3 : 0) + score(a.e)));
-      return skillPool[0].e;
+    // 실행 엔진이 연결된 스킬 보유 직원만 고른다 (수동 시작으로 꺼 둔 직원은 포함). 그런 직원이 없으면 아래 순위로 넘어간다
+    const hasEngine = (e) => (e.engine === 'local' ? Boolean(e.model) : CLI_ENGINES.includes(e.engine));
+    const liveSkillPool = skillPool.filter((x) => hasEngine(x.e));
+    const pickPool = liveSkillPool.length ? liveSkillPool : (d.employees.some((e) => hasEngine(e)) ? [] : skillPool);
+    if (pickPool.length) {
+      const rank = (x) => x.hits[0].score * 2 + Math.min(x.hits.length, 3) * 3 + (x.hits[0].sk.primary ? 3 : 0) + score(x.e);
+      pickPool.sort((a, b) => rank(b) - rank(a));
+      return pickPool[0].e;
     }
     // 2순위: Ego Lite · 컴퓨터 유즈 등 로컬 실행이 필수인 일은 이 컴퓨터에 실제 연결된 도구 가능 AI 우선
     if (needsLocalCu) {
