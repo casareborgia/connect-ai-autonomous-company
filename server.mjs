@@ -5611,12 +5611,27 @@ route('POST', '/api/agent/log', async ({ body }) => store.mutate((d) => {
   });
 }));
 
+// 승인 요청 문장에서 아이디·요청 말투·종류 이름을 빼고 남는 내용이 없으면 빈 요청으로 본다
+function approvalWhatIsEmpty(what) {
+  const rest = String(what || '')
+    .replace(/\b[tsah]\d+\b/gi, ' ')
+    .replace(/(승인|결재|요청|검토|확인|부탁(드립니다|드려요|해요)?|바랍니다|해\s*주세요|주세요|드립니다|합니다|입니다|이\s*건|건|진행|실행|결제|업로드|게시|메시지\s*발송|발송|댓글\s*답글|삭제|기타|please|approve|approval|request)/gi, ' ')
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+  return rest.length < 2;
+}
+
 route('POST', '/api/agent/approvals', async ({ body }) => store.mutate((d) => {
   const emp = requireAgent(d, body.from);
   const what = text(body.what, 1000);
   if (!what) throw new HttpError(400, '무엇을 승인받을지 적어 주세요.');
+  const draftIn = body.draft !== undefined && body.draft !== null ? text(body.draft, 5000) : '';
+  // 할 일 아이디나 "게시 승인 부탁" 만 적힌 요청은 대표가 무엇을 승인하는지 알 수 없다 (2026-12-05 a1: what "t108", 초안 없음)
+  if (!draftIn && approvalWhatIsEmpty(what)) {
+    throw new HttpError(400, '무엇을 승인받을지 내용이 없습니다. what 에 어디에(채널·계정) 무엇을(게시·결제·삭제할 것) 할지 한 문장으로 적고, 보낼 글은 draft(초안)에 넣어 다시 요청하세요. 할 일 아이디만 적으면 받지 않습니다.');
+  }
   const kind = APPROVAL_KINDS.includes(body.kind) ? body.kind : (detectGate(what) || '기타');
-  const t = body.taskId ? getTask(d, body.taskId) : null;
+  const whatTaskId = !body.taskId ? (what.match(/\b(t\d+)\b/) || [])[1] : null;
+  const t = body.taskId ? getTask(d, body.taskId) : (whatTaskId ? d.tasks.find((x) => x.id === whatTaskId) || null : null);
   const acc = (body.accountId ? d.resources.find((r) => r.id === body.accountId && r.kind === '계정') : null)
     || (t?.account ? d.resources.find((r) => r.id === t.account && r.kind === '계정') : null)
     || pickAccount(`${what} ${body.draft || ''}`, d.resources);
